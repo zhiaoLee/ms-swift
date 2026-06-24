@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import inspect
+import os
 import torch
 import torch.nn.functional as F
 import transformers
@@ -585,9 +586,100 @@ class Qwen3VLTemplate(Qwen2VLTemplate):
         return inputs
 
 
+def _resolve_brep_path(path: str) -> str:
+    """Resolve paths embedded by a dataset created on another machine."""
+    prefix_from = os.environ.get('BREP_PATH_PREFIX_FROM')
+    prefix_to = os.environ.get('BREP_PATH_PREFIX_TO')
+    if prefix_from and prefix_to and path.startswith(prefix_from):
+        path = prefix_to + path[len(prefix_from):]
+    data_root = os.environ.get('BREP_DATA_ROOT')
+    if data_root and not os.path.exists(path):
+        path = os.path.join(data_root, os.path.basename(path))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f'B-Rep graph not found: {path}. Configure BREP_DATA_ROOT or '
+            'BREP_PATH_PREFIX_FROM/BREP_PATH_PREFIX_TO for dataset path remapping.')
+    return path
+
+
+def _load_brep_graph(path: str):
+    if not path.lower().endswith('.bin'):
+        raise ValueError(f'Only preprocessed DGL .bin files are supported, got: {path}')
+    try:
+        import dgl
+    except ImportError as e:
+        raise ImportError('B-Rep input requires DGL. Install the DGL build matching your PyTorch/CUDA version.') from e
+    graphs, _ = dgl.load_graphs(_resolve_brep_path(path))
+    if len(graphs) != 1:
+        raise ValueError(f'Each B-Rep .bin must contain exactly one DGL graph, got {len(graphs)}: {path}')
+    return graphs[0]
+
+
+class Qwen3VLBrepTemplate(Qwen3VLTemplate):
+    """Qwen3-VL template with fixed-length B-Rep placeholders."""
+
+    brep_token = '<|brep_pad|>'
+
+    @property
+    def brep_token_id(self):
+        return self.processor.tokenizer.convert_tokens_to_ids(self.brep_token)
+
+    @property
+    def brep_num_tokens(self):
+        model = self.get_base_model(self._get_model())
+        return model.model.brep_resampler.num_tokens
+
+    def replace_tag(self, media_type, index, inputs):
+        if media_type == 'brep':
+            return [self.brep_token]
+        return super().replace_tag(media_type, index, inputs)
+
+    def _encode(self, inputs: StdTemplateInputs) -> Dict[str, Any]:
+        encoded = super()._encode(inputs)
+        if not inputs.breps:
+            return encoded
+
+        import dgl
+        graphs = [_load_brep_graph(path) for path in inputs.breps]
+        input_ids = encoded['input_ids']
+        labels = encoded['labels']
+        loss_scale = encoded.get('loss_scale')
+        indices = findall(input_ids, self.brep_token_id)
+        if len(indices) != len(graphs):
+            raise ValueError(f'Found {len(indices)} <brep> placeholders for {len(graphs)} B-Rep files.')
+
+        def get_new_tokens(_):
+            return [self.brep_token_id] * self.brep_num_tokens
+
+        input_ids, labels, loss_scale, _ = self._extend_tokens(
+            input_ids, labels, loss_scale, indices, get_new_tokens, mm_mask=[False] * len(input_ids))
+        encoded.update({
+            'input_ids': input_ids,
+            'labels': labels,
+            'loss_scale': loss_scale,
+            'brep_graphs': dgl.batch(graphs),
+        })
+        return encoded
+
+    def _data_collator_mm_data(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+        result = super()._data_collator_mm_data(batch)
+        graphs = [row['brep_graphs'] for row in batch if row.get('brep_graphs') is not None]
+        if graphs:
+            import dgl
+            result['brep_graphs'] = dgl.batch(graphs)
+        return result
+
+
 register_template(
     QwenTemplateMeta(
         MLLMTemplateType.qwen3_vl, template_cls=Qwen3VLTemplate, default_system=None, thinking_prefix='<think>\n'))
+
+register_template(
+    QwenTemplateMeta(
+        MLLMTemplateType.qwen3_vl_brep,
+        template_cls=Qwen3VLBrepTemplate,
+        default_system=None,
+        thinking_prefix='<think>\n'))
 
 
 class Qwen3_5Template(Qwen3VLTemplate):

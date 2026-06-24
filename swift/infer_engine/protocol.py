@@ -76,6 +76,9 @@ class InferRequest:
         videos (List[str]):
             Optional, a list of video resources associated with the request.
 
+        breps (List[str]):
+            Optional, a list of preprocessed DGL ``.bin`` B-Rep graphs associated with the request.
+
         tools (Optional[List[Tool]]):
             An optional list of tools. These should be organized in the agent_template format for
             tools requested by the system, for example 'react_en'.
@@ -88,13 +91,14 @@ class InferRequest:
     images: List[Union[str, Image.Image]] = field(default_factory=list)
     audios: List[str] = field(default_factory=list)
     videos: List[str] = field(default_factory=list)
+    breps: List[str] = field(default_factory=list)
 
     tools: Optional[List[Tool]] = None
     objects: Dict[str, Any] = field(default_factory=dict)
     chat_template_kwargs: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        for key in ['images', 'audios', 'videos']:
+        for key in ['images', 'audios', 'videos', 'breps']:
             val = getattr(self, key)
             if isinstance(val, str):
                 setattr(self, key, [val])

@@ -21,7 +21,7 @@ DATASET_TYPE = Union[HfDataset, HfIterableDataset]
 
 logger = get_logger()
 
-_pair_keys = ['messages', 'images', 'videos', 'audios', 'tools', 'objects']
+_pair_keys = ['messages', 'images', 'videos', 'audios', 'breps', 'tools', 'objects']
 
 
 class RowPreprocessor:
@@ -47,7 +47,8 @@ class RowPreprocessor:
         images_keys = ['images', 'image']
         audios_keys = ['audios', 'audio']
         videos_keys = ['videos', 'video']
-        for mm_type in ['images', 'audios', 'videos']:
+        breps_keys = ['breps', 'brep']
+        for mm_type in ['images', 'audios', 'videos', 'breps']:
             keys = locals()[f'{mm_type}_keys']
             for key in keys:
                 self.columns[key] = mm_type
@@ -94,7 +95,7 @@ class RowPreprocessor:
             elif isinstance(images, dict):
                 row[key] = [images]
 
-        for key in ['videos', 'audios']:
+        for key in ['videos', 'audios', 'breps']:
             mm_data = row.get(key)
             if mm_data is None:
                 continue

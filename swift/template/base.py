@@ -53,8 +53,10 @@ class Template(ProcessorMixin):
     - Various inference engines (Transformers, vLLM, LMDeploy, SGLang)
     - Advanced features like padding-free training, sequence parallelism, and loss scaling
     """
-    special_tokens = ['<image>', '<video>', '<audio>', '<bbox>', '<ref-object>', '<cot-process>', '<start-image>']
-    special_keys = ['images', 'videos', 'audios', 'objects']
+    special_tokens = [
+        '<image>', '<video>', '<audio>', '<brep>', '<bbox>', '<ref-object>', '<cot-process>', '<start-image>'
+    ]
+    special_keys = ['images', 'videos', 'audios', 'breps', 'objects']
 
     image_placeholder = ['<image>']
     video_placeholder = ['<video>']
@@ -389,7 +391,7 @@ class Template(ProcessorMixin):
         # passed as raw strings to model-specific templates. Templates that delegate
         # media loading to HF processors (e.g. Gemma4) need resolved absolute paths.
         if self.root_image_dir:
-            for media_list in (inputs.videos, inputs.audios):
+            for media_list in (inputs.videos, inputs.audios, inputs.breps):
                 for i, media_file in enumerate(media_list):
                     if isinstance(media_file, str) and not media_file.startswith('http'):
                         media_list[i] = _check_path(media_file) or media_file
@@ -1004,11 +1006,11 @@ class Template(ProcessorMixin):
         res_loss_scale: List[float] = []  # result of loss_scale_list
 
         # reset
-        for k in ['video', 'audio', 'object', 'box']:
+        for k in ['video', 'audio', 'brep', 'object', 'box']:
             setattr(inputs, f'{k}_idx', 0)
 
         for context, loss_scale in zip(context_list, loss_scale_list):
-            for k in ['video', 'audio']:
+            for k in ['video', 'audio', 'brep']:
                 if context == f'<{k}>' and inputs.is_multimodal and getattr(inputs, f'{k}_idx') < len(
                         getattr(inputs, f'{k}s')):
                     c_list = self.replace_tag(k, getattr(inputs, f'{k}_idx'), inputs)
@@ -1049,7 +1051,7 @@ class Template(ProcessorMixin):
         total_content = '\n'.join(total_content)
         if inputs.system:
             total_content = f'{inputs.system}\n{total_content}'
-        for media_type in ['image', 'audio', 'video']:
+        for media_type in ['image', 'audio', 'video', 'brep']:
             media_key, media_tag = f'{media_type}s', f'<{media_type}>'
             medias = getattr(inputs, media_key)
             if not isinstance(medias, list):

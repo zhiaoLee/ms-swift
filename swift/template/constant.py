@@ -133,6 +133,7 @@ class RMTemplateType:
 
 
 class MLLMTemplateType:
+    qwen3_vl_brep = 'qwen3_vl_brep'
     qwen_vl = 'qwen_vl'
     qwen_audio = 'qwen_audio'
     qwen2_vl = 'qwen2_vl'

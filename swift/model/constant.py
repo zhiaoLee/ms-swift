@@ -145,6 +145,7 @@ class MLLMModelType:
     qwen2_audio = 'qwen2_audio'
     qwen3_asr = 'qwen3_asr'
     qwen3_vl = 'qwen3_vl'
+    qwen3_vl_brep = 'qwen3_vl_brep'
     qwen3_vl_moe = 'qwen3_vl_moe'
     qwen3_vl_emb = 'qwen3_vl_emb'
     qwen3_vl_reranker = 'qwen3_vl_reranker'

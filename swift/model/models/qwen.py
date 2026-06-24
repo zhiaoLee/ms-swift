@@ -890,6 +890,7 @@ def _forward_qwen3_vl_or_qwen3_omni(
     pixel_values_videos,
     image_grid_thw,
     video_grid_thw,
+    brep_graphs=None,
 ):
     if inputs_embeds is None:
         inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -961,6 +962,24 @@ def _forward_qwen3_vl_or_qwen3_omni(
                 embed_joint[image_mask_joint, :] = img_embed
                 embed_joint[video_mask_joint, :] = vid_embed
                 deepstack_visual_embeds.append(embed_joint)
+    if brep_graphs is not None and input_ids is not None:
+        brep_mask = (input_ids == self.brep_token_id).unsqueeze(-1).expand_as(inputs_embeds)
+        brep_token_count = int(brep_mask[..., 0].sum().item())
+        # Generation keeps model kwargs between decoding steps.  Only the prefill
+        # input contains B-Rep placeholders, so skip UV-Net on cached token steps.
+        if brep_token_count:
+            from .brep_encoder import get_graph_batch_num_nodes
+            brep_graphs = brep_graphs.to(inputs_embeds.device)
+            face_features = self.brep_encoder(brep_graphs)
+            face_counts = get_graph_batch_num_nodes(brep_graphs, self.brep_config.node_type)
+            resampler_dtype = next(self.brep_resampler.parameters()).dtype
+            face_features = face_features.to(device=inputs_embeds.device, dtype=resampler_dtype)
+            brep_features = self.brep_resampler(face_features, face_counts)
+            brep_embeds = self.brep_projector(brep_features).to(inputs_embeds.device, inputs_embeds.dtype)
+            if brep_embeds.shape[0] != brep_token_count:
+                raise ValueError(f'B-Rep encoder returned {brep_embeds.shape[0]} tokens, but the prompt contains '
+                                 f'{brep_token_count} <|brep_pad|> placeholders.')
+            inputs_embeds = inputs_embeds.masked_scatter(brep_mask.to(inputs_embeds.device), brep_embeds)
     return inputs_embeds, visual_pos_masks, deepstack_visual_embeds
 
 
@@ -1006,10 +1025,11 @@ def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
         pixel_values_videos: Optional[torch.FloatTensor] = None,
         image_grid_thw: Optional[torch.LongTensor] = None,
         video_grid_thw: Optional[torch.LongTensor] = None,
+        brep_graphs=None,
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, output_cls]:
-        if not is_deepspeed_enabled():
+        if not is_deepspeed_enabled() and brep_graphs is None:
             return self.origin_forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -1029,7 +1049,7 @@ def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
 
         inputs_embeds, visual_pos_masks, deepstack_visual_embeds = _forward_qwen3_vl_or_qwen3_omni(
             self, processor, input_ids, inputs_embeds, pixel_values, pixel_values_videos, image_grid_thw,
-            video_grid_thw)
+            video_grid_thw, brep_graphs=brep_graphs)
         mm_token_type_ids = kwargs.pop('mm_token_type_ids', None)
         if position_ids is None:
             past_key_values_length = 0 if past_key_values is None else past_key_values.get_seq_length()
@@ -1094,6 +1114,141 @@ class Qwen3VLLoader(Qwen2VLLoader):
         return model
 
 
+def _load_attached_brep_weights(model, model_dir: str) -> bool:
+    """Reload dynamic ``model.brep_*`` modules from a full Swift checkpoint."""
+    dedicated_path = os.environ.get('BREP_MODULES_CKPT') or os.path.join(model_dir, 'brep_modules.bin')
+    if os.path.isfile(dedicated_path):
+        state_dict = torch.load(dedicated_path, map_location='cpu', weights_only=False)
+        model.load_state_dict(_unwrap_brep_state_dict(state_dict), strict=False)
+        return True
+
+    # PreTrainedModel does not know about dynamically attached modules while
+    # from_pretrained is running.  Read only their tensors from safetensors
+    # after the modules have been constructed.
+    import glob
+    prefixes = ('model.brep_encoder.', 'model.brep_resampler.', 'model.brep_projector.')
+    state_dict = {}
+    try:
+        from safetensors import safe_open
+        for shard in glob.glob(os.path.join(model_dir, '*.safetensors')):
+            with safe_open(shard, framework='pt', device='cpu') as f:
+                for key in f.keys():
+                    if key.startswith(prefixes):
+                        state_dict[key] = f.get_tensor(key)
+    except ImportError:
+        return False
+    if state_dict:
+        model.load_state_dict(state_dict, strict=False)
+        return True
+    return False
+
+
+def _unwrap_brep_state_dict(state_dict):
+    if isinstance(state_dict, dict):
+        for key in ('state_dict', 'model_state_dict', 'model'):
+            if key in state_dict and isinstance(state_dict[key], dict):
+                state_dict = state_dict[key]
+                break
+    return state_dict
+
+
+def _patch_brep_generate(model) -> None:
+    """Let transformers' generate() accept and forward the custom ``brep_graphs`` kwarg.
+
+    ``_validate_model_kwargs`` rejects kwargs absent from the top model's signature, and
+    ``prepare_inputs_for_generation`` may drop them. We strip ``brep_graphs`` before the
+    stock validation and re-inject it into the per-step model inputs so it reaches the
+    (inner) patched forward at prefill; decode steps carry no ``<|brep_pad|>`` tokens, so
+    UV-Net is skipped there.
+    """
+    if getattr(model, '_brep_generate_patched', False):
+        return
+    _orig_validate = model._validate_model_kwargs
+    def _validate_model_kwargs(model_kwargs, *args, **kwargs):
+        model_kwargs.pop('brep_graphs', None)
+        return _orig_validate(model_kwargs, *args, **kwargs)
+    model._validate_model_kwargs = _validate_model_kwargs
+
+    _orig_prepare = model.prepare_inputs_for_generation
+    def _prepare_inputs_for_generation(*args, **kwargs):
+        brep_graphs = kwargs.get('brep_graphs', None)
+        model_inputs = _orig_prepare(*args, **kwargs)
+        if brep_graphs is not None:
+            model_inputs['brep_graphs'] = brep_graphs
+        return model_inputs
+    model.prepare_inputs_for_generation = _prepare_inputs_for_generation
+    model._brep_generate_patched = True
+
+
+class Qwen3VLBrepLoader(Qwen3VLLoader):
+    BREP_TOKEN = '<|brep_pad|>'
+
+    def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
+        from .brep_encoder import (BrepEncoderConfig, BrepProjector, BrepTokenResampler, ExternalUVNetEncoder,
+                                   load_module_checkpoint)
+
+        model = super().get_model(model_dir, config, processor, model_kwargs)
+        tokenizer = processor.tokenizer
+        num_added = tokenizer.add_special_tokens({'additional_special_tokens': [self.BREP_TOKEN]})
+        if num_added:
+            model.resize_token_embeddings(len(tokenizer))
+            # Persist the new vocab size into config (incl. text_config) so that a model
+            # saved with save_pretrained reloads at the resized embedding size. On resume
+            # the token already exists (num_added==0) and the embedding is already sized.
+            new_vocab = len(tokenizer)
+            model.config.vocab_size = new_vocab
+            if hasattr(model.config, 'text_config'):
+                model.config.text_config.vocab_size = new_vocab
+
+        saved_config = getattr(config, 'brep_encoder_config', None)
+        config_path = os.environ.get('BREP_CONFIG')
+        if config_path:
+            brep_config = BrepEncoderConfig.from_file(config_path)
+        elif saved_config:
+            brep_config = BrepEncoderConfig(**dict(saved_config))
+        else:
+            brep_config = BrepEncoderConfig.from_env()
+
+        inner = model.model
+        hidden_size = model.config.text_config.hidden_size
+        inner.brep_encoder = ExternalUVNetEncoder(brep_config)
+        inner.brep_resampler = BrepTokenResampler(
+            brep_config.encoder_output_dim, brep_config.num_tokens, brep_config.resampler_heads)
+        inner.brep_projector = BrepProjector(
+            brep_config.encoder_output_dim, hidden_size, brep_config.projector_hidden_dim)
+        inner.brep_config = brep_config
+        inner.brep_token_id = tokenizer.convert_tokens_to_ids(self.BREP_TOKEN)
+        model.brep_token_id = inner.brep_token_id
+        model.config.brep_token_id = inner.brep_token_id
+        model.config.brep_encoder_config = brep_config.__dict__
+
+        restored = _load_attached_brep_weights(model, model_dir)
+        uvnet_checkpoint = os.environ.get('BREP_UVNET_CKPT')
+        if not restored and uvnet_checkpoint:
+            incompatible = load_module_checkpoint(
+                inner.brep_encoder.encoder,
+                uvnet_checkpoint,
+                state_dict_key=brep_config.checkpoint_state_dict_key,
+                strip_prefix=brep_config.checkpoint_strip_prefix,
+                strict=False)
+            logger.info(f'[brep] loaded UV-Net checkpoint: missing={len(incompatible.missing_keys)}, '
+                        f'unexpected={len(incompatible.unexpected_keys)}')
+        elif not restored:
+            logger.warning('[brep] no B-Rep module checkpoint was loaded; UV-Net and bridge modules are initialized '
+                           'from their class defaults.')
+
+        device = next(inner.language_model.parameters()).device
+        inner.brep_encoder.to(device=device)
+        inner.brep_resampler.to(device=device, dtype=model.dtype)
+        inner.brep_projector.to(device=device, dtype=model.dtype)
+        # Keep pretrained UV-Net BatchNorm running stats frozen even when the Trainer
+        # flips the whole model to train() mode (standard frozen-encoder fine-tuning).
+        if brep_config.freeze_batchnorm:
+            inner.brep_encoder.lock_batchnorm()
+        _patch_brep_generate(model)
+        return model
+
+
 register_model(
     ModelMeta(
         MLLMModelType.qwen3_vl, [
@@ -1121,6 +1276,22 @@ register_model(
         architectures=['Qwen3VLForConditionalGeneration'],
         requires=['transformers>=4.57', 'qwen_vl_utils>=0.0.14', 'decord'],
         tags=['vision', 'video']))
+
+register_model(
+    ModelMeta(
+        MLLMModelType.qwen3_vl_brep,
+        [
+            ModelGroup([
+                Model('Qwen/Qwen3-VL-2B-Instruct'),
+                Model('Qwen/Qwen3-VL-4B-Instruct'),
+                Model('Qwen/Qwen3-VL-8B-Instruct'),
+            ], TemplateType.qwen3_vl_brep),
+        ],
+        Qwen3VLBrepLoader,
+        model_arch=ModelArch.qwen3_vl_brep,
+        architectures=['Qwen3VLForConditionalGeneration'],
+        requires=['transformers>=4.57', 'qwen_vl_utils>=0.0.14', 'decord', 'dgl'],
+        tags=['vision', 'video', 'brep']))
 
 
 class Qwen3VLMoeLoader(Qwen3VLLoader):
